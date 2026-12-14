@@ -2,11 +2,26 @@
 import inspect
 import json
 import sys
-from typing import Any, Callable, get_type_hints
+import types
+from collections.abc import Callable
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 PROTOCOL_VERSION = "2024-11-05"
 
 _JSON_TYPES = {int: "integer", float: "number", str: "string", bool: "boolean", list: "array", dict: "object"}
+
+
+def _json_type(hint: Any) -> str:
+    """Map a Python type hint to a JSON Schema type; unknown hints fall back to "string"."""
+    origin = get_origin(hint)
+    if origin in (Union, types.UnionType):
+        members = [a for a in get_args(hint) if a is not type(None)]
+        return _json_type(members[0]) if len(members) == 1 else "string"
+    return _JSON_TYPES.get(origin or hint, "string")
+
+
+def _error(msg_id: Any, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
 class RpcError(Exception):
@@ -26,7 +41,7 @@ class Server:
             hints = get_type_hints(f)
             props, required = {}, []
             for p in inspect.signature(f).parameters.values():
-                props[p.name] = {"type": _JSON_TYPES.get(hints.get(p.name), "string")}
+                props[p.name] = {"type": _json_type(hints.get(p.name))}
                 if p.default is inspect.Parameter.empty:
                     required.append(p.name)
             tool_name = name or f.__name__
@@ -38,16 +53,21 @@ class Server:
             return f
         return register(fn) if fn else register
 
-    def handle(self, msg: dict) -> dict | None:
+    def handle(self, msg: Any) -> dict | None:
         """Handle one JSON-RPC message. Returns None for notifications."""
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+            return _error(None, -32600, "Invalid Request")
         msg_id = msg.get("id")
         if msg_id is None:
             return None
+        params = msg.get("params")
+        if params is not None and not isinstance(params, dict):
+            return _error(msg_id, -32602, "params must be an object")
         try:
-            result = self._dispatch(msg.get("method"), msg.get("params") or {})
+            result = self._dispatch(msg["method"], params or {})
             return {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except RpcError as err:
-            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": err.code, "message": err.message}}
+            return _error(msg_id, err.code, err.message)
 
     def _dispatch(self, method: str | None, params: dict) -> Any:
         if method == "initialize":
@@ -64,8 +84,11 @@ class Server:
             tool = self._tools.get(params.get("name"))
             if tool is None:
                 raise RpcError(-32602, f"Unknown tool: {params.get('name')}")
+            arguments = params.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                raise RpcError(-32602, "arguments must be an object")
             try:
-                value = tool[0](**(params.get("arguments") or {}))
+                value = tool[0](**arguments)
                 return {"content": [{"type": "text", "text": str(value)}], "isError": False}
             except Exception as exc:  # tool failures are reported to the model, not the transport
                 return {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True}
@@ -78,9 +101,18 @@ class Server:
             if not line.strip():
                 continue
             try:
-                response = self.handle(json.loads(line))
+                payload = json.loads(line)
             except json.JSONDecodeError:
-                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+                response = _error(None, -32700, "Parse error")
+            else:
+                if isinstance(payload, list):  # JSON-RPC batch
+                    if not payload:
+                        response = _error(None, -32600, "Invalid Request")
+                    else:
+                        replies = [r for r in (self.handle(m) for m in payload) if r is not None]
+                        response = replies or None
+                else:
+                    response = self.handle(payload)
             if response is not None:
                 stdout.write(json.dumps(response) + "\n")
                 stdout.flush()

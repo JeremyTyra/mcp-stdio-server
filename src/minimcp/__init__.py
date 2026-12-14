@@ -1,3 +1,3 @@
-from .server import Server, RpcError, PROTOCOL_VERSION
+from .server import PROTOCOL_VERSION, RpcError, Server
 
-__all__ = ["Server", "RpcError", "PROTOCOL_VERSION"]
+__all__ = ["PROTOCOL_VERSION", "RpcError", "Server"]
